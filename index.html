@@ -296,7 +296,7 @@ img{max-width:100%}
 <input type="file" id="fAdd" accept="application/pdf,.pdf,image/*" multiple hidden>
 <input type="file" id="fImg" accept="image/*" hidden>
 
-<script>window.FOLIO_SITE = true; window.FOLIO_VERSION = "2026.11.27-d65052";</script>
+<script>window.FOLIO_SITE = true; window.FOLIO_VERSION = "2026.12.07-b9642e";</script>
 <script src="vendor/pdf.min.js"></script>
 <script src="vendor/pdf-lib.min.js"></script>
 <script src="vendor/jszip.min.js"></script>
@@ -780,6 +780,37 @@ function syncSameField(key, src) { pagesEl.querySelectorAll(`.fld[data-key="${CS
 function redrawForms() { pagesEl.querySelectorAll('.pv').forEach(pv => { const p = pageById(pv.dataset.id); if (p) drawForms(pv, p); }); }
 
 /* ---------- watermark ---------- */
+// one watermark text can be placed several times: the main mark (wm.ox/oy/size) plus wm.extra [{ox, oy, size}]
+function wmMarks(wm) {
+  const main = { ox: wm.ox || 0, oy: wm.oy || 0, size: wm.size };
+  return wm.tiled ? [main] : [main, ...(wm.extra || [])];
+}
+function wmSetMark(wm, i, m) {
+  if (i === 0) Object.assign(wm, m);
+  else wm.extra[i - 1] = { ...wm.extra[i - 1], ...m };
+}
+let wmSel = 0;
+const wmLines = wm => wm.text.split('\n').filter((l, i, a) => l.trim() || a.length === 1);
+function wmBox(wm, size) {
+  const c = wmBox.c || (wmBox.c = document.createElement('canvas').getContext('2d'));
+  c.font = `700 ${size}px Helvetica, Arial, sans-serif`;
+  const lines = wmLines(wm);
+  return [Math.max(...lines.map(l => c.measureText(l).width)), size * 1.25 * lines.length];
+}
+// which placed mark is under (x, y) in page view units, else the nearest one
+function wmHit(wm, W, H, x, y) {
+  const a = wm.angle * Math.PI / 180;
+  let best = 0, bestD = Infinity;
+  wmMarks(wm).forEach((m, i) => {
+    const cx = W / 2 + m.ox * W, cy = H / 2 + m.oy * H, dx = x - cx, dy = y - cy;
+    const lx = dx * Math.cos(a) + dy * Math.sin(a), ly = -dx * Math.sin(a) + dy * Math.cos(a);
+    const [bw, bh] = wmBox(wm, m.size), pad = 14;
+    const inside = Math.abs(lx) <= bw / 2 + pad && Math.abs(ly) <= bh / 2 + pad;
+    const d = inside ? -1 / (1 + bw * bh) : Math.hypot(dx, dy);
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  return best;
+}
 function wmCenters(W, H, bw, bh, wm) {
   const cx = W / 2 + (wm.ox || 0) * W, cy = H / 2 + (wm.oy || 0) * H;
   if (!wm.tiled) return [[cx, cy]];
@@ -796,25 +827,32 @@ function wmCenters(W, H, bw, bh, wm) {
   }
   return out;
 }
-function drawWm(ctx, W, H, k, wm) {
-  const lines = wm.text.split('\n').filter((l, i, a) => l.trim() || a.length === 1);
-  ctx.save();
-  ctx.font = `700 ${wm.size * k}px Helvetica, Arial, sans-serif`;
-  const bw = Math.max(...lines.map(l => ctx.measureText(l).width / k)), lh = wm.size * 1.25, bh = lh * lines.length;
-  ctx.fillStyle = wm.color; ctx.globalAlpha = wm.opacity; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  for (const [x, y] of wmCenters(W, H, bw, bh, wm)) {
-    ctx.save(); ctx.translate(x * k, y * k); ctx.rotate(wm.angle * Math.PI / 180);
-    lines.forEach((l, i) => ctx.fillText(l, 0, (i - (lines.length - 1) / 2) * lh * k));
+function drawWm(ctx, W, H, k, wm, selIdx = -1) {
+  const lines = wmLines(wm);
+  wmMarks(wm).forEach((m, mi) => {
+    const mw = { ...wm, ...m };
+    ctx.save();
+    ctx.font = `700 ${mw.size * k}px Helvetica, Arial, sans-serif`;
+    const bw = Math.max(...lines.map(l => ctx.measureText(l).width / k)), lh = mw.size * 1.25, bh = lh * lines.length;
+    ctx.fillStyle = wm.color; ctx.globalAlpha = wm.opacity; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const [x, y] of wmCenters(W, H, bw, bh, mw)) {
+      ctx.save(); ctx.translate(x * k, y * k); ctx.rotate(wm.angle * Math.PI / 180);
+      lines.forEach((l, i) => ctx.fillText(l, 0, (i - (lines.length - 1) / 2) * lh * k));
+      if (mi === selIdx && !wm.tiled) { // outline the mark being moved (screen only, never saved)
+        ctx.globalAlpha = 0.9; ctx.strokeStyle = '#0B6E5B'; ctx.lineWidth = 1.5 * k / S.scale; ctx.setLineDash([5 * k / S.scale, 4 * k / S.scale]);
+        const pad = 6; ctx.strokeRect((-bw / 2 - pad) * k, (-bh / 2 - pad) * k, (bw + 2 * pad) * k, (bh + 2 * pad) * k);
+      }
+      ctx.restore();
+    }
     ctx.restore();
-  }
-  ctx.restore();
+  });
 }
 function drawWmLayer(pv, p) {
   const c = pv.querySelector('.wmc');
   const v = vp(p), dpr = Math.min(devicePixelRatio || 1, 2);
   if (!S.wm) { c.width = c.height = 0; return; }
   c.width = Math.round(v.width * dpr); c.height = Math.round(v.height * dpr);
-  drawWm(c.getContext('2d'), v.width / S.scale, v.height / S.scale, S.scale * dpr, S.wm);
+  drawWm(c.getContext('2d'), v.width / S.scale, v.height / S.scale, S.scale * dpr, S.wm, S.tool === 'wmmove' && wmMarks(S.wm).length > 1 ? wmSel : -1);
 }
 function redrawWm() { pagesEl.querySelectorAll('.pv').forEach(pv => { const p = pageById(pv.dataset.id); if (p) drawWmLayer(pv, p); }); }
 
@@ -837,7 +875,7 @@ function onPagePointer(e) {
     return startMove(e, pv, p, id, wasSel);
   }
   if (S.tool === 'hl' || S.tool === 'ink' || S.tool === 'redact') { e.preventDefault(); return startStroke(e, pv, p, v, x, y); }
-  if (S.tool === 'wmmove') { e.preventDefault(); return startWmMove(e, pv, v); }
+  if (S.tool === 'wmmove') { e.preventDefault(); return startWmMove(e, pv, v, x, y); }
   e.preventDefault(); // stops the follow-up mouse events stealing focus; scrolling still works
   onTap(e, () => tapAction(pv, p, x, y));
 }
@@ -1215,17 +1253,41 @@ async function runOcr(pages, langs) {
   if (done) queueRecentSave();
 }
 
-function startWmMove(e, pv, v) {
+function addWmMark() {
+  if (!S.wm) return;
+  commit(() => {
+    const wm = S.wm, m = wmMarks(wm)[Math.min(wmSel, wmMarks(wm).length - 1)];
+    wm.tiled = false; wm.extra = wm.extra || [];
+    // drop the copy below the current one (or above it if there is no room), so both are visible
+    const oy = m.oy + 0.25 <= 0.45 ? m.oy + 0.25 : Math.max(-0.45, m.oy - 0.25);
+    wm.extra.push({ ox: m.ox, oy, size: m.size });
+    wmSel = wm.extra.length;
+  });
+  redrawWm(); syncChrome();
+  toast('Added another watermark. Drag it into place.');
+}
+function deleteWmMark() {
+  if (!S.wm || wmMarks(S.wm).length < 2) return;
+  commit(() => {
+    const wm = S.wm;
+    if (wmSel === 0) { const nx = wm.extra.shift(); Object.assign(wm, nx); }
+    else wm.extra.splice(wmSel - 1, 1);
+    wmSel = Math.max(0, wmSel - 1);
+  });
+  redrawWm(); syncChrome();
+}
+function startWmMove(e, pv, v, x, y) {
   if (!S.wm) return setTool('select');
   pv.setPointerCapture(e.pointerId);
-  const before = snap(), sx = e.clientX, sy = e.clientY, ox = S.wm.ox || 0, oy = S.wm.oy || 0;
+  const W = v.width / S.scale, H = v.height / S.scale, idx = wmHit(S.wm, W, H, x / S.scale, y / S.scale);
+  if (idx !== wmSel) { wmSel = idx; redrawWm(); }
+  const before = snap(), sx = e.clientX, sy = e.clientY, { ox, oy } = wmMarks(S.wm)[idx];
   let moved = false, raf = 0;
   const mv = ev => {
     const dx = ev.clientX - sx, dy = ev.clientY - sy;
     if (!moved && Math.hypot(dx, dy) < 3) return;
     moved = true;
-    S.wm.ox = Math.max(-0.5, Math.min(0.5, ox + dx / v.width));
-    S.wm.oy = Math.max(-0.5, Math.min(0.5, oy + dy / v.height));
+    wmSetMark(S.wm, idx, { ox: Math.max(-0.5, Math.min(0.5, ox + dx / v.width)), oy: Math.max(-0.5, Math.min(0.5, oy + dy / v.height)) });
     if (!raf) raf = requestAnimationFrame(() => { raf = 0; redrawWm(); });
   };
   const up = () => {
@@ -1469,6 +1531,7 @@ function setTool(k, keepSel) {
   if (wasEdit && k !== prev) pagesEl.querySelectorAll('.edhint').forEach(r => r.remove());
   if (!keepSel && k !== 'select' && S.sel) { const old = S.sel; S.sel = null; redrawPage(old.pageId); }
   $('#app').dataset.tool = k; syncChrome();
+  if ((prev === 'wmmove') !== (k === 'wmmove') && S.wm) redrawWm();
 }
 const HL = ['#FFE14D', '#7BE38C', '#FF8FBE', '#7CC6FF'];
 const INK = ['#111111', '#1D3A8A', '#C62828', '#0B6E5B'];
@@ -1521,10 +1584,15 @@ function syncChrome() {
   } else if (S.tool === 'note') {
     pr.append(h('span', { class: 'hint' }, 'Tap the page to pin a comment. It shows up as a note in Acrobat and Preview too.'));
   } else if (S.tool === 'wmmove') {
-    pr.append(lbl('Watermark'), h('span', { class: 'hint' }, 'Drag on the page to move the watermark'),
-      h('button', { class: 'chip', onclick: () => { if (!S.wm) return; commit(() => { S.wm.ox = 0; S.wm.oy = 0; }); redrawWm(); } }, 'Centre it'),
-      h('button', { class: 'chip', 'aria-label': 'Make watermark smaller', onclick: () => { if (!S.wm) return; commit(() => { S.wm.size = Math.max(8, Math.round(S.wm.size / 1.15)); }); redrawWm(); } }, 'A−'),
-      h('button', { class: 'chip', 'aria-label': 'Make watermark bigger', onclick: () => { if (!S.wm) return; commit(() => { S.wm.size = Math.min(120, Math.round(S.wm.size * 1.15)); }); redrawWm(); } }, 'A+'),
+    const n = S.wm ? wmMarks(S.wm).length : 0; if (wmSel >= n) wmSel = Math.max(0, n - 1);
+    const cur = () => wmMarks(S.wm)[wmSel];
+    const resize = f => { if (!S.wm) return; commit(() => wmSetMark(S.wm, wmSel, { size: Math.max(8, Math.min(120, Math.round(f(cur().size)))) })); redrawWm(); };
+    pr.append(lbl('Watermark'), h('span', { class: 'hint' }, n > 1 ? 'Drag any watermark to move it. The outlined one is the one the buttons change.' : 'Drag on the page to move the watermark'),
+      h('button', { class: 'chip', onclick: addWmMark }, '+ Add another'),
+      h('button', { class: 'chip', onclick: () => { if (!S.wm) return; commit(() => wmSetMark(S.wm, wmSel, { ox: 0, oy: 0 })); redrawWm(); } }, 'Centre it'),
+      h('button', { class: 'chip', 'aria-label': 'Make watermark smaller', onclick: () => resize(s => s / 1.15) }, 'A−'),
+      h('button', { class: 'chip', 'aria-label': 'Make watermark bigger', onclick: () => resize(s => s * 1.15) }, 'A+'),
+      ...(n > 1 ? [h('button', { class: 'chip', onclick: deleteWmMark }, 'Delete this one')] : []),
       h('button', { class: 'chip on', onclick: () => setTool('select') }, 'Done'));
   } else if (S.tool === 'place') {
     pr.append(h('span', { class: 'hint' }, S.pending?.kind === 'sign' ? 'Tap where your signature should go' : S.pending?.kind === 'stamp' ? 'Tap where the stamp should go' : 'Tap where the image should go'), h('button', { class: 'chip', onclick: () => setTool('select') }, 'Cancel'));
@@ -1778,11 +1846,12 @@ function openWmModal() {
   const size = h('input', { type: 'range', min: 10, max: 60, value: wm.size, 'aria-label': 'Text size' });
   const op = h('input', { type: 'range', min: 10, max: 80, value: Math.round(wm.opacity * 100), 'aria-label': 'Opacity' });
   const ang = h('select', {}, ...[[-45, 'Diagonal, steep'], [-30, 'Diagonal'], [0, 'Straight across']].map(([v, l]) => h('option', { value: v }, l))); ang.value = wm.angle;
-  const lay = h('select', {}, h('option', { value: '1' }, 'Repeat across the page'), h('option', { value: '0' }, 'Once (you can drag it)')); lay.value = wm.tiled ? '1' : '0';
+  const lay = h('select', {}, h('option', { value: '1' }, 'Repeat across the page'), h('option', { value: '0' }, (wm.extra || []).length ? `Placed ${wm.extra.length + 1} times (drag each)` : 'Once (you can drag it)')); lay.value = wm.tiled ? '1' : '0';
   const flat = h('input', { type: 'checkbox', id: 'wmFlat', checked: wm.flatten });
   const colorRow = h('div', { class: 'row', style: 'gap:8px;align-items:center' });
   const sync = () => {
     wm.text = txt.value || ' '; wm.size = +size.value; wm.opacity = +op.value / 100; wm.angle = +ang.value; wm.tiled = lay.value === '1'; wm.flatten = flat.checked;
+    if (wm.extra) wm.extra = wm.extra.map(m => ({ ...m, size: wm.size }));
     S.wm = { ...wm }; redrawWm();
     colorRow.textContent = ''; colorRow.append(...swatches(['#C62828', '#1D3A8A', '#555555', '#0B6E5B'], wm.color, c => { wm.color = c; sync(); }));
   };
@@ -1796,13 +1865,14 @@ function openWmModal() {
     h('div', { class: 'row' }, h('label', { class: 'field' }, h('span', {}, 'Size'), size), h('label', { class: 'field' }, h('span', {}, 'Strength'), op)),
     h('div', { class: 'row' }, h('label', { class: 'field' }, h('span', {}, 'Layout'), lay), h('label', { class: 'field' }, h('span', {}, 'Angle'), ang)),
     h('div', { class: 'field' }, h('span', {}, 'Colour'), colorRow),
+    h('p', { class: 'note-s', style: 'margin:0' }, 'Front and back of a card on one page? Tap Apply and move, then + Add another to put a second watermark on the other side.'),
     h('label', { class: 'check', for: 'wmFlat' }, flat, h('span', {}, 'Make it hard to remove', h('small', {}, 'Saves each page as a picture with the watermark burned in, so it can’t be edited out. Text on the page will no longer be selectable.'))),
   ];
   let done = false;
   const close = modal('Watermark', body, c => [
     prevWm || S.wm ? h('button', { class: 'btn danger', onclick: () => { done = true; if (prevWm) pushUndo(before); S.wm = null; redrawWm(); syncChrome(); c(); } }, 'Remove') : null,
     h('button', { class: 'btn ghost', onclick: () => { c(); } }, 'Cancel'),
-    h('button', { class: 'btn ghost', onclick: () => { done = true; pushUndo(before); sync(); c(); setTool('wmmove'); } }, 'Apply and move'),
+    h('button', { class: 'btn ghost', onclick: () => { done = true; pushUndo(before); sync(); c(); wmSel = 0; setTool('wmmove'); } }, 'Apply and move'),
     h('button', { class: 'btn primary', onclick: () => { done = true; pushUndo(before); sync(); syncChrome(); c(); toast('Watermark added to every page. Use Save to export it.'); } }, 'Apply'),
   ].filter(Boolean));
   // revert preview if closed without applying
@@ -1960,8 +2030,12 @@ async function drawAnnot(out, cp, font, o, imgCache) {
   }
 }
 function drawWmPdf(cp, bold, p) {
-  const wm = S.wm, v = vp(p, 1), lines = wm.text.split('\n').filter((l, i, a) => l.trim() || a.length === 1);
+  const lines = wmLines(S.wm);
   if (!lines.every(l => textFits(bold, l))) throw new Error('The watermark has characters the standard PDF font can’t show. Turn on “Make it hard to remove” and save again.');
+  for (const m of wmMarks(S.wm)) drawWmPdfMark(cp, bold, p, { ...S.wm, ...m }, lines);
+}
+function drawWmPdfMark(cp, bold, p, wm, lines) {
+  const v = vp(p, 1);
   const ws = lines.map(l => bold.widthOfTextAtSize(l, wm.size)), bw = Math.max(...ws), lh = wm.size * 1.25, bh = lh * lines.length;
   const th = -wm.angle + totalRot(p), t = th * Math.PI / 180, u = [Math.cos(t), Math.sin(t)], up = [-Math.sin(t), Math.cos(t)];
   for (const [cx, cy] of wmCenters(v.width, v.height, bw, bh, wm)) {
